@@ -1,6 +1,9 @@
 """Native wlroots output layout for the existing labwc desktop."""
+import json
 import re
 import subprocess
+
+from signage.schedule import displays_on
 
 TRANSFORMS = {"normal": "normal", "left": "90", "inverted": "180", "right": "270"}
 
@@ -39,6 +42,35 @@ def parse_outputs(text):
 def read_outputs():
     result = subprocess.run(["wlr-randr"], check=True, capture_output=True, text=True, timeout=10)
     return parse_outputs(result.stdout)
+
+
+def set_output_power(config, powered):
+    """Change power only on the configured connectors that need it."""
+    command = ["wlopm", "--json"]
+    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=3)
+    modes = {item["output"]: item["power-mode"] for item in json.loads(result.stdout)}
+    desired = "on" if powered else "off"
+    operations = []
+    for channel in config["channels"].values():
+        name = output_name(channel["output"])
+        if name in modes and modes[name] != desired:
+            operations += [f"--{desired}", name]
+    if operations:
+        result = subprocess.run(command + operations, check=True, capture_output=True, text=True, timeout=3)
+        errors = json.loads(result.stdout)["errors"]
+        if errors:
+            raise ValueError(f"wlopm could not set power: {errors}")
+
+
+def apply_display_schedule(config, now):
+    powered = displays_on(config["display_schedule"], now)
+    try:
+        set_output_power(config, powered)
+    finally:
+        # The layout transaction can enable outputs. Only run it during on hours.
+        if powered:
+            configure_outputs(config)
+    return powered
 
 
 def configure_outputs(config):

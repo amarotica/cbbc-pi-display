@@ -36,7 +36,7 @@ async def update_channel(browser, config, name):
         return False
 
 
-async def run(config, once=False):
+async def run(config, once=False, *, config_path=None):
     from playwright.async_api import async_playwright
 
     while True:
@@ -54,6 +54,11 @@ async def run(config, once=False):
         if once:
             return 0 if all(results) else 1
         await asyncio.sleep(max(1, config["poll_seconds"] - (time.monotonic() - started)))
+        if config_path is not None:
+            try:
+                config = load_config(config_path)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                LOG.warning("Keeping previous updater settings: %s", error)
 
 
 def main():
@@ -64,7 +69,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     config = load_config(args.config)
     Path(config["cache_dir"]).mkdir(parents=True, exist_ok=True)
-    raise SystemExit(asyncio.run(run(config, args.once)))
+    raise SystemExit(asyncio.run(run(config, args.once, config_path=args.config)))
 
 
 if __name__ == "__main__":

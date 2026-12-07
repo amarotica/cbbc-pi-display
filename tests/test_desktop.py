@@ -1,11 +1,16 @@
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from signage.control import main as signagectl
 from signage.desktop_setup import BEGIN, find_session, install_autostart, migrate_config
-from signage.display import configure_outputs, parse_outputs
+from signage.display import apply_display_schedule, configure_outputs, parse_outputs, set_output_power
+from signage.schedule import DEFAULT_SCHEDULE, displays_on
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUTS = '''HDMI-A-1 "First TV (HDMI-A-1)"
@@ -110,6 +115,46 @@ class DisplayTests(unittest.TestCase):
             configure_outputs(self.config)
         self.assertIn("1920x1080", run.call_args.args[0])
 
+    def test_power_command_targets_only_configured_outputs_that_need_it(self):
+        modes = [{"output": "HDMI-A-1", "power-mode": "off"},
+                 {"output": "HDMI-A-2", "power-mode": "on"},
+                 {"output": "DP-1", "power-mode": "on"}]
+        with patch("signage.display.subprocess.run", side_effect=[
+            Mock(stdout=json.dumps(modes)), Mock(stdout='{"errors":[]}'),
+            Mock(stdout=json.dumps([modes[0], modes[2]])),
+        ]) as run:
+            set_output_power(self.config, False)
+            set_output_power(self.config, False)
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ["wlopm", "--json"], ["wlopm", "--json", "--off", "HDMI-A-2"], ["wlopm", "--json"],
+        ])
+
+    def test_night_check_skips_layout_recovery_and_morning_check_restores_it(self):
+        with patch("signage.display.set_output_power") as power, patch("signage.display.configure_outputs") as layout:
+            self.assertFalse(apply_display_schedule(self.config, datetime(2026, 12, 4, 6, tzinfo=timezone.utc)))
+            power.assert_called_once_with(self.config, False)
+            layout.assert_not_called()
+            power.reset_mock()
+            self.assertTrue(apply_display_schedule(self.config, datetime(2026, 12, 4, 18, 30, tzinfo=timezone.utc)))
+            power.assert_called_once_with(self.config, True)
+            layout.assert_called_once_with(self.config)
+
+
+class ScheduleTests(unittest.TestCase):
+    def test_default_boundaries_follow_pacific_time_in_winter_and_summer(self):
+        for month, utc_wake, utc_sleep in ((1, 18, 6), (7, 17, 5)):
+            with self.subTest(month=month):
+                self.assertFalse(displays_on(DEFAULT_SCHEDULE, datetime(2026, month, 1, utc_wake, 29, tzinfo=timezone.utc)))
+                self.assertTrue(displays_on(DEFAULT_SCHEDULE, datetime(2026, month, 1, utc_wake, 30, tzinfo=timezone.utc)))
+                self.assertFalse(displays_on(DEFAULT_SCHEDULE, datetime(2026, month, 2, utc_sleep, tzinfo=timezone.utc)))
+
+    def test_overnight_on_interval_and_disabled_schedule(self):
+        schedule = {"enabled": True, "on": "21:00", "off": "06:00"}
+        self.assertTrue(displays_on(schedule, datetime(2026, 12, 1, 8, tzinfo=timezone.utc)))
+        self.assertFalse(displays_on(schedule, datetime(2026, 12, 1, 14, tzinfo=timezone.utc)))
+        schedule["enabled"] = False
+        self.assertTrue(displays_on(schedule, datetime(2026, 12, 1, 14, tzinfo=timezone.utc)))
+
 
 class DesktopSetupTests(unittest.TestCase):
     def setUp(self):
@@ -156,12 +201,13 @@ class DesktopSetupTests(unittest.TestCase):
     def test_old_config_migration_preserves_custom_settings_and_cache_path(self):
         path = self.home / "config.json"
         config = {"cache_dir": "/var/lib/cbbc-signage", "poll_seconds": 77, "channels": {
-            "food": {"output": "HDMI-1", "url": "https://example.org/custom"},
+            "food": {"output": "HDMI-1", "rotation": "right", "url": "https://example.org/custom"},
             "drinks": {"output": "DP-2"}}}
         original = json.dumps(config)
         path.write_text(original)
         self.assertTrue(migrate_config(path))
         config["channels"]["food"]["output"] = "HDMI-A-1"
+        config["display_schedule"] = {"enabled": True, "on": "10:30", "off": "22:00"}
         self.assertEqual(json.loads(path.read_text()), config)
         self.assertFalse(migrate_config(path))
         self.assertEqual(path.with_name("config.json.before-cbbc-signage").read_text(), original)
@@ -183,6 +229,7 @@ class DesktopSetupTests(unittest.TestCase):
         self.assertTrue(migrate_config(path, rotation="left"))
         config["channels"]["food"].update(rotation="left", viewport=[1080, 1920])
         config["channels"]["drinks"].update(rotation="left", viewport=[1440, 2560])
+        config["display_schedule"] = DEFAULT_SCHEDULE
         self.assertEqual(json.loads(path.read_text()), config)
         self.assertFalse(migrate_config(path, rotation="left"))
 
@@ -193,6 +240,37 @@ class DesktopSetupTests(unittest.TestCase):
         self.assertTrue(migrate_config(path, rotation="normal"))
         self.assertEqual(json.loads(path.read_text())["channels"]["food"]["viewport"], [1920, 1080])
         self.assertFalse(migrate_config(path, rotation="normal"))
+
+    def test_cli_settings_survive_upgrade_and_preserve_unrelated_values(self):
+        path = self.home / "config.json"
+        config = json.loads((ROOT / "config.example.json").read_text())
+        config["channels"]["drinks"]["url"] = "https://example.org/custom-drinks"
+        path.write_text(json.dumps(config))
+        with patch("signage.common.socket.gethostname", return_value="lmt-pi-2"), redirect_stdout(io.StringIO()):
+            signagectl(["rotation", "normal", "--channel", "drinks"], path)
+            signagectl(["schedule", "--on", "11:00"], path)
+            signagectl(["schedule", "--disable"], path)
+            self.assertFalse(migrate_config(path))
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["display_schedule"], {"enabled": False, "on": "11:00", "off": "22:00"})
+            self.assertEqual(saved["channels"]["food"], config["channels"]["food"])
+            self.assertEqual(saved["channels"]["drinks"], {
+                **config["channels"]["drinks"], "rotation": "normal", "viewport": [1920, 1080],
+            })
+            self.assertIsNone(saved["location"])
+            signagectl(["schedule", "--enable"], path)
+            saved["display_schedule"]["enabled"] = True
+            self.assertEqual(json.loads(path.read_text()), saved)
+
+    def test_cli_rejects_invalid_and_equal_times_without_writing(self):
+        path = self.home / "config.json"
+        original = (ROOT / "config.example.json").read_bytes()
+        path.write_bytes(original)
+        with patch("signage.common.socket.gethostname", return_value="lmt-pi-2"), redirect_stderr(io.StringIO()):
+            for value in ("25:00", "9:00", "22:00"):
+                with self.subTest(value=value), self.assertRaises(SystemExit):
+                    signagectl(["schedule", "--on", value], path)
+                self.assertEqual(path.read_bytes(), original)
 
     def test_missing_desktop_fails_preflight(self):
         with self.assertRaises(ValueError):

@@ -7,16 +7,16 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 target_user=${SUDO_USER:-}
-target_rotation=left
+target_rotation=
 while (($#)); do
     case "$1" in
         --user) [[ $# -ge 2 ]] || { echo 'Missing --user value' >&2; exit 1; }; target_user=$2; shift 2 ;;
-        --rotation) [[ $# -ge 2 ]] || { echo 'Missing --rotation value' >&2; exit 1; }; target_rotation=$2; shift 2 ;;
+        --rotation) [[ $# -ge 2 && -n $2 ]] || { echo 'Missing --rotation value' >&2; exit 1; }; target_rotation=$2; shift 2 ;;
         *) echo "Unknown argument: $1" >&2; exit 1 ;;
     esac
 done
 case "$target_rotation" in
-    left|right|normal|inverted) ;;
+    ''|left|right|normal|inverted) ;;
     *) echo 'Rotation must be left, right, normal, or inverted.' >&2; exit 1 ;;
 esac
 if [[ ! $target_user =~ ^[a-z_][a-z0-9_-]*\$?$ || $target_user == root ]] || ! id "$target_user" &>/dev/null; then
@@ -36,7 +36,7 @@ if ! command -v labwc >/dev/null || ! command -v lightdm >/dev/null; then
     echo 'This installer reuses an existing labwc/LightDM desktop. Install Raspberry Pi OS Desktop first.' >&2
     exit 1
 fi
-desktop_session=$(python3 "$source_dir/signage/desktop_setup.py" --home "$target_home" --find-session)
+desktop_session=$(cd "$source_dir" && python3 -m signage.desktop_setup --home "$target_home" --find-session)
 desktop_args=()
 labwc_command=$(pgrep -u "$(id -u "$target_user")" -a -x labwc || true)
 if [[ $labwc_command =~ (^|[[:space:]])(-m|--merge-config)([[:space:]]|$) || $desktop_session == LXDE-pi-labwc || $desktop_session == rpd-labwc ]]; then
@@ -55,15 +55,16 @@ if ! command -v chromium >/dev/null && ! command -v chromium-browser >/dev/null;
 fi
 apt-get update
 apt-get install -y --no-install-recommends \
-    python3 python3-venv python3-pyqt5 python3-pil qtwayland5 wlr-randr "${browser_packages[@]}"
+    python3 python3-venv python3-pyqt5 python3-pil qtwayland5 wlr-randr wlopm tzdata "${browser_packages[@]}"
 
 systemctl stop cbbc-signage-updater.service 2>/dev/null || true
-install -d "$install_dir/signage" "$install_dir/bin" "$install_dir/systemd" "$config_dir" "$cache_dir"
+install -d "$install_dir/signage" "$install_dir/bin" "$install_dir/systemd" "$config_dir" "$cache_dir" /usr/local/bin
 # Copy explicit files, so updating from the installed directory is safe too.
 if [[ $source_dir != "$install_dir" ]]; then
     install -m 644 "$source_dir"/signage/*.py "$install_dir/signage/"
     install -m 644 "$source_dir/requirements.txt" "$install_dir/requirements.txt"
     install -m 755 "$source_dir/bin/session.sh" "$install_dir/bin/session.sh"
+    install -m 755 "$source_dir/bin/signagectl.sh" "$install_dir/bin/signagectl.sh"
     install -m 644 "$source_dir/systemd/cbbc-signage-updater.service" "$install_dir/systemd/"
     install -m 644 "$source_dir/config.example.json" "$install_dir/config.example.json"
 fi
@@ -75,9 +76,13 @@ python3 -m venv --system-site-packages "$install_dir/.venv"
 # Reuse the desktop's system Chromium; no second browser or install-deps bundle.
 chown -R "$target_user:$(id -gn "$target_user")" "$cache_dir"
 cd "$install_dir"
-"$install_dir/.venv/bin/python" -m signage.desktop_setup \
-    --migrate-config "$config_dir/config.json" --rotation "$target_rotation"
+migration_args=(--migrate-config "$config_dir/config.json")
+if [[ -n $target_rotation ]]; then
+    migration_args+=(--rotation "$target_rotation")
+fi
+flock "$config_dir/.config.lock" "$install_dir/.venv/bin/python" -m signage.desktop_setup "${migration_args[@]}"
 "$install_dir/.venv/bin/python" -c 'from signage.common import load_config; load_config("/etc/cbbc-signage/config.json")'
+install -m 755 "$install_dir/bin/signagectl.sh" /usr/local/bin/signagectl
 runuser -u "$target_user" -- "$install_dir/.venv/bin/python" -m signage.desktop_setup \
     --home "$target_home" "${desktop_args[@]}"
 
@@ -108,6 +113,6 @@ systemctl set-default graphical.target
 echo
 echo "Installed for $target_user on $(hostname -s). Config: $config_dir/config.json"
 echo "Using existing Wayland desktop session: $desktop_session"
-echo "Both outputs use rotation: $target_rotation (left = 90 degrees counterclockwise)"
+/usr/local/bin/signagectl status
 echo 'Connect both displays, then run: sudo reboot'
 echo 'The first successful fetch is needed before a menu can be displayed offline.'

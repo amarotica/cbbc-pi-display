@@ -8,6 +8,8 @@ import re
 import shutil
 import tempfile
 
+from signage.schedule import DEFAULT_SCHEDULE
+
 BEGIN = "# BEGIN CBBC SIGNAGE"
 END = "# END CBBC SIGNAGE"
 BLOCK = f"{BEGIN}\n/opt/cbbc-signage/bin/session.sh &\n{END}\n"
@@ -86,28 +88,33 @@ def install_autostart(home, system_autostart, merge_config=False):
     path.chmod(path.stat().st_mode | 0o100)
 
 
+def rotate_channel(channel, rotation):
+    changed = channel.get("rotation") != rotation
+    channel["rotation"] = rotation
+    size = channel.get("viewport")
+    if size and len(size) == 2:
+        width, height = size
+        portrait = rotation in {"left", "right"}
+        if (portrait and width > height) or (not portrait and height > width):
+            channel["viewport"] = [height, width]
+            changed = True
+    return changed
+
+
 def migrate_config(path, rotation=None):
     if rotation is not None and rotation not in {"normal", "left", "right", "inverted"}:
         raise ValueError("rotation must be normal, left, right, or inverted")
     path = Path(path)
     config = json.loads(path.read_text())
-    changed = False
+    changed = "display_schedule" not in config
+    config.setdefault("display_schedule", DEFAULT_SCHEDULE.copy())
     for channel in config["channels"].values():
         output = channel.get("output")
         if output in {"HDMI-1", "HDMI-2"}:
             channel["output"] = output.replace("HDMI-", "HDMI-A-")
             changed = True
         if rotation is not None:
-            if channel.get("rotation") != rotation:
-                channel["rotation"] = rotation
-                changed = True
-            size = channel.get("viewport")
-            if size and len(size) == 2:
-                width, height = size
-                portrait = rotation in {"left", "right"}
-                if (portrait and width > height) or (not portrait and height > width):
-                    channel["viewport"] = [height, width]
-                    changed = True
+            changed |= rotate_channel(channel, rotation)
     if changed:
         replace_text(path, json.dumps(config, indent=2) + "\n")
     return changed

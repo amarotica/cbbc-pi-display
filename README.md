@@ -1,6 +1,6 @@
 # Common Block Raspberry Pi signage
 
-Dual-display, unattended signage for Raspberry Pi 4. Both displays default to portrait orientation, rotated 90 degrees counterclockwise. The hostname selects the venue; no per-Pi URL editing is needed.
+Dual-display, unattended signage for Raspberry Pi 4. Both displays default to portrait orientation, rotated 90 degrees counterclockwise, with daily HDMI hours of 10:30 a.m. to 10 p.m. Pacific. The hostname selects the venue; no per-Pi URL editing is needed.
 
 | Hostname | Food: HDMI-A-1 | Drinks: HDMI-A-2 |
 | --- | --- | --- |
@@ -28,9 +28,9 @@ If installing from a root shell, specify the existing kiosk account:
 sudo bash setup.sh --user YOUR_USERNAME
 ```
 
-The installer adds Python/venv, PyQt5, Pillow, Qt's Wayland plugin (`qtwayland5`), and the small `wlr-randr` output utility. It reuses `chromium` or `chromium-browser` already installed on the desktop; if neither is present, it installs the distribution's `chromium` package. Playwright is installed as a Python dependency, but **no Playwright browser download or `install --with-deps` bundle is run**. It does not install Xorg, Openbox, or another LightDM instance.
+The installer adds Python/venv, PyQt5, Pillow, Qt's Wayland plugin (`qtwayland5`), `tzdata`, and the small `wlr-randr` and `wlopm` display utilities. It reuses `chromium` or `chromium-browser` already installed on the desktop; if neither is present, it installs the distribution's `chromium` package. Playwright is installed as a Python dependency, but **no Playwright browser download or `install --with-deps` bundle is run**. It does not install Xorg, Openbox, or another LightDM instance.
 
-Installation needs internet access for missing packages and Python dependencies. It does not reboot automatically. Repeat installation from an updated checkout to update the software; custom menu settings and cached PNGs are preserved. Setup applies `left` (90 degrees counterclockwise) rotation to both channels, including existing installs, and orients the configured viewports to portrait. To install a different orientation, use `sudo bash setup.sh --rotation normal` (or `right` / `inverted`). Updates take effect fully after a reboot.
+Installation needs internet access for missing packages and Python dependencies. Repeat installation from an updated checkout to update the software, then reboot. Upgrades preserve custom menu settings, rotations, schedules, and cached PNGs. An older install without a schedule gets the default hours. To set both rotations explicitly during setup, use `sudo bash setup.sh --rotation normal` (or `left`, `right`, or `inverted`).
 
 The existing user labwc autostart file receives one managed launch block. Unrelated startup commands are preserved; changed existing files receive a `.before-cbbc-signage` backup. With Pi's `labwc -m`, the system autostart continues running separately. The setup disables standard `swayidle` blanking for the signage account, and uses the Pi's screen-blanking setting when available. The launcher stops the account's existing `swayidle` process at startup. Custom screen-locking/power-management programs need separate configuration.
 
@@ -52,7 +52,21 @@ The normal fetch interval is 300 seconds. Publication takes an additional few se
 
 ## Configure menus and displays
 
-Edit `/etc/cbbc-signage/config.json`, then reboot (or restart the updater and the graphical session). The example in this repository contains all defaults.
+Run `signagectl` from anywhere over SSH. Use 24-hour Pacific time for the schedule.
+
+```bash
+signagectl status
+sudo signagectl rotation right --channel drinks
+sudo signagectl rotation left                       # Both displays
+sudo signagectl schedule --on 10:30 --off 22:00      # Daily hours
+sudo signagectl schedule --off 23:00                 # Change only the sleep time
+sudo signagectl schedule --disable                   # Keep both displays on
+sudo signagectl schedule --enable                    # Resume the saved hours
+```
+
+Changing either time also enables the schedule. The viewer checks for schedule and rotation changes within about ten seconds while the desktop session is running. Rotation is applied when HDMI is on. If it changes the viewport shape, the updater uses the new dimensions on its next fetch and retains the last good menu until a new render succeeds. The schedule follows Pacific daylight saving time even when the Pi uses another system timezone. The TVs can sleep while the Pi stays reachable over SSH and continues fetching menus.
+
+For advanced settings, edit `/etc/cbbc-signage/config.json`. The updater reads changes on its next cycle. Restart the graphical session after changing the location, cache directory, or connector names. The example in this repository contains the defaults.
 
 | Setting | Meaning |
 | --- | --- |
@@ -62,6 +76,7 @@ Edit `/etc/cbbc-signage/config.json`, then reboot (or restart the updater and th
 | `settle_seconds` | Wait after page load before capturing; increase for slow JavaScript pages. |
 | `stable_seconds` | Interval between two captures which must have identical pixels. |
 | `timezone` | Browser timezone; default `America/Los_Angeles`. |
+| `display_schedule` | Daily on and off times used by the viewer, default `10:30` and `22:00`, enabled. Use `signagectl schedule` to adjust them. |
 | `browser_executable` | `null` finds system `chromium`/`chromium-browser`; an explicit executable path overrides discovery. |
 | Channel `output` | Exact Wayland connector name; default food `HDMI-A-1`, drinks `HDMI-A-2`. Previous `HDMI-1`/`HDMI-2` names are also accepted as aliases. |
 | Channel `viewport` | Fixed browser CSS width/height, default `[1080, 1920]`. Monitor reports never override this. |
@@ -77,9 +92,9 @@ The page canvas (`html` and `body`) and the viewer's surrounding fill use the me
 
 The **website owns all layout**: use the full viewport for its background and fit the header plus media within it. For example, `html, body { margin: 0; width: 100%; height: 100%; }` and a `100dvh` menu layout provide the available box. Match header/media widths and use aspect-preserving CSS such as `object-fit: contain` on the website. Content below or outside the visible viewport is clipped, as it would be in a fullscreen browser; the Pi does not scroll or resize the document to include it. Existing `screens.json` files from earlier versions are ignored.
 
-Displays should be powered on at boot; if a TV does not advertise a connector while off, that menu window appears when it reconnects. A missing channel's window is closed immediately on Qt's screen-removal notification so it does not remain on the other TV.
+Leave the TVs on the Pi's HDMI input and allow their normal no-signal standby. The viewer uses `wlopm` to turn both configured HDMI signals off and back on at the scheduled times. A TV that disconnects from the Pi while asleep gets its menu window back when it reconnects. Verify that both TVs wake from no-signal standby and stay on the Pi's input before relying on the schedule. [Debian wlopm manual](https://manpages.debian.org/trixie/wlopm/wlopm.1.en.html)
 
-The signage viewer controls the two configured outputs' layout using `wlr-randr`: food at the left, drinks at the right, scale 1, with the requested rotations. It checks every ten seconds and only applies an output transaction when settings differ, avoiding repeated display mode resets on an unchanged desktop. Any additional outputs are left alone. Avoid configuring a competing automatic output profile with a different layout for these two displays.
+The signage viewer controls the two configured outputs' layout using `wlr-randr`: food at the left, drinks at the right, scale 1, with the requested rotations. During on hours it checks the layout every ten seconds and applies an output transaction only when settings differ. Any additional outputs are left alone. Avoid configuring a competing automatic output profile with a different layout for these two displays.
 
 **Verify HDMI mapping on the actual Pi.** The Pi 4’s physical ports are labelled HDMI0 and HDMI1; labwc commonly names the outputs `HDMI-A-1` and `HDMI-A-2`. Connector names and cabling must be checked once on your hardware. It never assigns food/drinks by monitor enumeration order or moves a missing channel onto the other screen.
 
@@ -93,16 +108,6 @@ XDG_RUNTIME_DIR="/run/user/$(id -u)" WAYLAND_DISPLAY=wayland-0 wlr-randr
 If the session's socket is not named `wayland-0`, find it with `find "/run/user/$(id -u)" -maxdepth 1 -type s -name 'wayland-*'` and use that socket's filename as `WAYLAND_DISPLAY`. These commands inspect the running desktop over SSH; `$XDG_SESSION_TYPE` in the SSH shell itself describes the SSH login, not the graphical session.
 
 If your system uses different connector names, update the channel `output` values. `left` applies Wayland's `90` transform (counterclockwise); `right` applies `270` (clockwise). TVs that boot with missing EDID may require fixed video modes in Raspberry Pi OS; this installer leaves boot firmware settings unchanged.
-
-To rotate an existing installation counterclockwise without rerunning package installation, first copy this updated checkout to the Pi, then run from its repository directory:
-
-```bash
-sudo python3 -m signage.desktop_setup \
-    --migrate-config /etc/cbbc-signage/config.json --rotation left
-sudo reboot
-```
-
-This updates both rotations and configured viewport orientations using a JSON parser, preserving temporary URL overrides and other menu settings. It saves a backup when no `.before-cbbc-signage` backup already exists. The viewer reads rotation at startup, so restarting only the updater does not apply it. Cached menus remain visible offline; fresh renders use the configured fixed viewport.
 
 ## Website readiness and current source-page findings
 

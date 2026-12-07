@@ -10,7 +10,8 @@ from PyQt5.QtGui import QColor, QPainter, QPixmap
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from signage.common import CANVAS_BACKGROUND, SnapshotStore, load_config
-from signage.display import configure_outputs
+from signage.display import apply_display_schedule
+from signage.schedule import pacific_now
 
 LOG = logging.getLogger("signage.viewer")
 
@@ -105,19 +106,41 @@ def main():
     config = load_config(args.config)
     if app.platformName() != "wayland":
         raise SystemExit("Start the viewer inside the labwc session with QT_QPA_PLATFORM=wayland")
-    configure_outputs(config)
     app.setQuitOnLastWindowClosed(False)
     app.setOverrideCursor(Qt.BlankCursor)
     windows = {}
+    last_power = None
+    last_error = None
 
     def reconcile():
         reconcile_windows(config, app, windows)
 
     def check_topology():
+        nonlocal last_power, last_error
         try:
-            configure_outputs(config)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            LOG.exception("Could not configure displays; retrying")
+            latest = load_config(args.config)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            config_error = f"Keeping previous display settings: {error}"
+        else:
+            config_error = None
+            config["display_schedule"] = latest["display_schedule"]
+            for name, channel in config["channels"].items():
+                channel["rotation"] = latest["channels"][name].get("rotation", "normal")
+        try:
+            powered = apply_display_schedule(config, pacific_now())
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            output_error = f"Could not configure displays; retrying: {error}"
+        else:
+            output_error = None
+            if powered != last_power:
+                LOG.info("Scheduled HDMI power: %s", "on" if powered else "off")
+                last_power = powered
+        errors = (config_error, output_error)
+        if errors != last_error:
+            for message in errors:
+                if message:
+                    LOG.warning("%s", message)
+            last_error = errors
 
     # Keep the GUI event loop responsive to signals and display hotplug events.
     timer = QTimer()
@@ -130,6 +153,7 @@ def main():
     app.screenAdded.connect(lambda *_: reconcile())
     signal.signal(signal.SIGTERM, lambda *_: app.quit())
     signal.signal(signal.SIGINT, lambda *_: app.quit())
+    check_topology()
     reconcile()
     raise SystemExit(app.exec_())
 

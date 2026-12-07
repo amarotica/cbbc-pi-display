@@ -12,13 +12,21 @@ from urllib.parse import urlsplit
 from PIL import Image
 
 from signage.display import output_name
+from signage.schedule import DEFAULT_SCHEDULE, validate_schedule
 
 CHANNELS = {"food": "food", "drinks": "drink"}
 CANVAS_BACKGROUND = "#0b3c4a"
 
 
 def load_config(path, hostname=None):
-    config = json.loads(Path(path).read_text(encoding="utf-8"))
+    return validate_config(json.loads(Path(path).read_text(encoding="utf-8")), hostname)
+
+
+def validate_config(config, hostname=None):
+    if not isinstance(config, dict):
+        raise ValueError("Configuration must be a JSON object")
+    config.setdefault("display_schedule", DEFAULT_SCHEDULE.copy())
+    validate_schedule(config["display_schedule"])
     location = config.get("location")
     if location is None:
         match = re.fullmatch(r"(lmt|mfr)-pi-\d+", (hostname or socket.gethostname()).split(".")[0].lower())

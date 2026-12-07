@@ -6,6 +6,11 @@
   "settle_seconds": 3,
   "stable_seconds": 1,
   "timezone": "America/Los_Angeles",
+  "display_schedule": {
+    "enabled": true,
+    "on": "10:30",
+    "off": "22:00"
+  },
   "browser_executable": null,
   "channels": {
     "food": {
