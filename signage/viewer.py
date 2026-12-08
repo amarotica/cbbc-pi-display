@@ -10,8 +10,8 @@ from PyQt5.QtGui import QColor, QPainter, QPixmap
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from signage.common import CANVAS_BACKGROUND, SnapshotStore, load_config
-from signage.display import apply_display_schedule
-from signage.schedule import pacific_now
+from signage.display import apply_display_power
+from signage.schedule import displays_on, pacific_now
 
 LOG = logging.getLogger("signage.viewer")
 
@@ -111,12 +111,13 @@ def main():
     windows = {}
     last_power = None
     last_error = None
+    restored_outputs = None
 
     def reconcile():
         reconcile_windows(config, app, windows)
 
     def check_topology():
-        nonlocal last_power, last_error
+        nonlocal last_power, last_error, restored_outputs
         try:
             latest = load_config(args.config)
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -127,14 +128,26 @@ def main():
             for name, channel in config["channels"].items():
                 channel["rotation"] = latest["channels"][name].get("rotation", "normal")
         try:
-            powered = apply_display_schedule(config, pacific_now())
+            powered = displays_on(config["display_schedule"], pacific_now())
+            if powered != last_power:
+                LOG.info("Scheduled HDMI power: %s", "on" if powered else "off")
+                last_power = powered
+                restored_outputs = None
+                if powered:
+                    # Recreate fullscreen requests after Wayland processes the new layout.
+                    for window in windows.values():
+                        window.close()
+                    windows.clear()
+            restored_outputs = apply_display_power(config, powered, restored_outputs=restored_outputs)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             output_error = f"Could not configure displays; retrying: {error}"
         else:
             output_error = None
-            if powered != last_power:
-                LOG.info("Scheduled HDMI power: %s", "on" if powered else "off")
-                last_power = powered
+            if powered:
+                expected = {channel["output"] for channel in config["channels"].values()}
+                missing = expected.difference(restored_outputs)
+                if missing:
+                    output_error = f"Waiting for a usable HDMI mode on {', '.join(sorted(missing))}"
         errors = (config_error, output_error)
         if errors != last_error:
             for message in errors:

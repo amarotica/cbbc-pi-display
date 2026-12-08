@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from signage.control import main as signagectl
 from signage.desktop_setup import BEGIN, find_session, install_autostart, migrate_config
-from signage.display import apply_display_schedule, configure_outputs, parse_outputs, set_output_power
+from signage.display import apply_display_power, configure_outputs, parse_outputs, set_output_power
 from signage.schedule import DEFAULT_SCHEDULE, displays_on
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,12 +95,16 @@ class DisplayTests(unittest.TestCase):
             configure_outputs(self.config)
         self.assertIn("1920x1080@60.000000Hz", run.call_args.args[0])
 
-    def test_bad_mode_does_not_apply_a_partial_layout(self):
-        self.outputs[1]["modes"] = []
+    def test_output_without_modes_does_not_block_other_output_rotation(self):
+        self.config["channels"]["drinks"]["rotation"] = "right"
+        self.outputs[0].update(enabled=False, modes=[])
         with patch("signage.display.read_outputs", return_value=self.outputs), patch("signage.display.subprocess.run") as run:
-            with self.assertRaises(ValueError):
-                configure_outputs(self.config)
-            run.assert_not_called()
+            restored = configure_outputs(self.config)
+        self.assertEqual(restored, ("HDMI-A-2",))
+        self.assertEqual(run.call_args.args[0], [
+            "wlr-randr", "--output", "HDMI-A-2", "--on", "--mode", "1920x1080@60.000000Hz",
+            "--transform", "270", "--scale", "1", "--pos", "0,0",
+        ])
 
     def test_disabled_connector_without_preferred_flag_uses_advertised_mode(self):
         self.outputs[1].update(enabled=False, modes=[{"width": 1920, "height": 1080,
@@ -129,15 +133,36 @@ class DisplayTests(unittest.TestCase):
             ["wlopm", "--json"], ["wlopm", "--json", "--off", "HDMI-A-2"], ["wlopm", "--json"],
         ])
 
-    def test_night_check_skips_layout_recovery_and_morning_check_restores_it(self):
-        with patch("signage.display.set_output_power") as power, patch("signage.display.configure_outputs") as layout:
-            self.assertFalse(apply_display_schedule(self.config, datetime(2026, 12, 4, 6, tzinfo=timezone.utc)))
+    def test_wake_reapplies_layout_once_even_if_compositor_reports_no_changes(self):
+        with patch("signage.display.set_output_power") as power, \
+                patch("signage.display.read_outputs", return_value=self.outputs) as read, \
+                patch("signage.display.subprocess.run") as run:
+            asleep = apply_display_power(self.config, False)
+            self.assertIsNone(asleep)
             power.assert_called_once_with(self.config, False)
-            layout.assert_not_called()
-            power.reset_mock()
-            self.assertTrue(apply_display_schedule(self.config, datetime(2026, 12, 4, 18, 30, tzinfo=timezone.utc)))
-            power.assert_called_once_with(self.config, True)
-            layout.assert_called_once_with(self.config)
+            read.assert_not_called()
+            run.assert_not_called()
+
+            restored = apply_display_power(self.config, True, restored_outputs=asleep)
+            self.assertEqual(restored, ("HDMI-A-1", "HDMI-A-2"))
+            power.assert_called_with(self.config, True)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0].count("--on"), 2)
+            apply_display_power(self.config, True, restored_outputs=restored)
+            run.assert_called_once()
+
+    def test_wake_falls_back_to_layout_and_applies_it_again_when_second_head_returns(self):
+        self.outputs[0]["position"] = (0, 0)
+        with patch("signage.display.set_output_power", side_effect=ValueError("output missing")), \
+                patch("signage.display.read_outputs", side_effect=[self.outputs[:1], self.outputs]), \
+                patch("signage.display.subprocess.run") as run, self.assertLogs("signage.display", level="WARNING"):
+            restored = apply_display_power(self.config, True)
+            self.assertEqual(restored, ("HDMI-A-1",))
+            self.assertNotIn("HDMI-A-2", run.call_args.args[0])
+            restored = apply_display_power(self.config, True, restored_outputs=restored)
+            self.assertEqual(restored, ("HDMI-A-1", "HDMI-A-2"))
+            self.assertEqual(run.call_count, 2)
+            self.assertIn("HDMI-A-2", run.call_args.args[0])
 
 
 class ScheduleTests(unittest.TestCase):

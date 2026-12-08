@@ -1,10 +1,10 @@
 """Native wlroots output layout for the existing labwc desktop."""
 import json
+import logging
 import re
 import subprocess
 
-from signage.schedule import displays_on
-
+LOG = logging.getLogger(__name__)
 TRANSFORMS = {"normal": "normal", "left": "90", "inverted": "180", "right": "270"}
 
 
@@ -62,26 +62,30 @@ def set_output_power(config, powered):
             raise ValueError(f"wlopm could not set power: {errors}")
 
 
-def apply_display_schedule(config, now):
-    powered = displays_on(config["display_schedule"], now)
+def apply_display_power(config, powered, *, restored_outputs=None):
+    if not powered:
+        set_output_power(config, False)
+        return None
     try:
-        set_output_power(config, powered)
-    finally:
-        # The layout transaction can enable outputs. Only run it during on hours.
-        if powered:
-            configure_outputs(config)
-    return powered
+        set_output_power(config, True)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        if restored_outputs is None:
+            LOG.warning("HDMI power request failed, trying the output layout: %s", error)
+    # A power request can only see outputs still exposed to that protocol.
+    # Explicitly set the mode and transform on wake and on late hotplug.
+    return configure_outputs(config, previously_seen=restored_outputs or ())
 
 
-def configure_outputs(config):
-    """Apply one atomic layout transaction, only when settings actually differ."""
+def configure_outputs(config, *, previously_seen=None):
+    """Apply the layout and return the configured connectors with usable modes."""
     outputs = read_outputs()
     by_name = {output["name"]: output for output in outputs}
     command = ["wlr-randr"]
+    usable = []
     changed = False
     x = 0
-    for name in ("food", "drinks"):
-        channel = config["channels"][name]
+    for channel_name in ("food", "drinks"):
+        channel = config["channels"][channel_name]
         output = by_name.get(output_name(channel["output"]))
         if output is None:
             continue
@@ -90,16 +94,23 @@ def configure_outputs(config):
         mode = mode or next((m for m in modes if "preferred" in m["flags"]), None)
         mode = mode or (modes[0] if modes else None)
         if mode is None:
-            raise ValueError(f"No usable mode advertised by {output['name']}")
+            continue
+        name = output["name"]
+        usable.append(name)
         transform = TRANSFORMS[channel.get("rotation", "normal")]
         changed |= (not output.get("enabled") or output.get("position") != (x, 0)
-                    or output.get("transform") != transform or output.get("scale") != 1)
+                    or output.get("transform") != transform or output.get("scale") != 1
+                    or (previously_seen is not None and name not in previously_seen))
         mode_name = f"{mode['width']}x{mode['height']}"
         if mode["refresh"]:
             mode_name += f"@{mode['refresh']}Hz"
-        command += ["--output", output["name"], "--on", "--mode", mode_name,
+        command += ["--output", name, "--on", "--mode", mode_name,
                     "--transform", transform, "--scale", "1", "--pos", f"{x},0"]
         x += mode["height"] if transform in {"90", "270"} else mode["width"]
     if changed:
-        subprocess.run(command, check=True, timeout=10)
-    return tuple(output["name"] for output in outputs)
+        try:
+            subprocess.run(command, check=True, capture_output=True, text=True, timeout=10)
+        except subprocess.CalledProcessError as error:
+            details = (error.stderr or error.stdout or "").strip() or str(error)
+            raise ValueError(f"wlr-randr could not apply the layout: {details}") from error
+    return tuple(usable)
