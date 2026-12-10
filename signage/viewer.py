@@ -4,6 +4,7 @@ import logging
 import signal
 import subprocess
 import sys
+import time
 
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QColor, QPainter, QPixmap
@@ -14,6 +15,7 @@ from signage.display import apply_display_power
 from signage.schedule import displays_on, pacific_now
 
 LOG = logging.getLogger("signage.viewer")
+SCREEN_SETTLE_SECONDS = 4
 
 
 class MenuWindow(QWidget):
@@ -69,27 +71,27 @@ def matching_screens(config, screens):
     return {name: by_name.get(channel["output"]) for name, channel in config["channels"].items()}
 
 
-def reconcile_windows(config, app, windows):
+def reconcile_windows(config, app, windows, *, ready_outputs=None):
     sizes = {}
     for name, screen in matching_screens(config, app.screens()).items():
         window = windows.get(name)
+        if window is not None and (screen is None or window.windowHandle().screen() != screen):
+            # A disconnect can move the old fullscreen surface to another output.
+            window.close()
+            del windows[name]
+            window = None
         if screen is None:
-            if window:
-                window.close()
-                del windows[name]
             continue
+        geometry = screen.geometry()
         if window is None:
-            LOG.info("%s on %s", name, screen.name())
+            if ready_outputs is not None and screen.name() not in ready_outputs:
+                continue
+            LOG.info("%s on %s (%dx%d)", name, screen.name(), geometry.width(), geometry.height())
             window = windows[name] = MenuWindow(
                 screen, SnapshotStore(config["cache_dir"], config["location"], name), name.title())
-        elif window.windowHandle().screen() != screen:
-            # A disconnect can make Qt move a window to the remaining display.
-            window.hide()
-            window.windowHandle().setScreen(screen)
-            window.showFullScreen()
         window.refresh()
-        sizes[name] = [round(screen.geometry().width() * screen.devicePixelRatio()),
-                       round(screen.geometry().height() * screen.devicePixelRatio())]
+        sizes[name] = [round(geometry.width() * screen.devicePixelRatio()),
+                       round(geometry.height() * screen.devicePixelRatio())]
     return sizes
 
 
@@ -112,9 +114,26 @@ def main():
     last_power = None
     last_error = None
     restored_outputs = None
+    screen_ready_at = {}
+
+    def defer_mapping(output):
+        screen_ready_at[output] = time.monotonic() + SCREEN_SETTLE_SECONDS
 
     def reconcile():
-        reconcile_windows(config, app, windows)
+        ready = ()
+        if last_power:
+            now = time.monotonic()
+            ready = tuple(name for name in restored_outputs or () if now >= screen_ready_at.get(name, 0))
+        reconcile_windows(config, app, windows, ready_outputs=ready)
+
+    def watch_screen(screen):
+        output = screen.name()
+        screen.geometryChanged.connect(lambda *_: defer_mapping(output))
+        defer_mapping(output)
+
+    def screen_removed(screen):
+        defer_mapping(screen.name())
+        reconcile()
 
     def check_topology():
         nonlocal last_power, last_error, restored_outputs
@@ -134,11 +153,15 @@ def main():
                 last_power = powered
                 restored_outputs = None
                 if powered:
-                    # Recreate fullscreen requests after Wayland processes the new layout.
                     for window in windows.values():
                         window.close()
                     windows.clear()
-            restored_outputs = apply_display_power(config, powered, restored_outputs=restored_outputs)
+            outputs = apply_display_power(config, powered, restored_outputs=restored_outputs)
+            if powered:
+                # Qt may still advertise the old outputs while the TVs renegotiate HDMI.
+                for output in set(outputs).difference(restored_outputs or ()):
+                    defer_mapping(output)
+            restored_outputs = outputs
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             output_error = f"Could not configure displays; retrying: {error}"
         else:
@@ -162,8 +185,10 @@ def main():
     outputs_timer = QTimer()
     outputs_timer.timeout.connect(check_topology)
     outputs_timer.start(10000)
-    app.screenRemoved.connect(lambda *_: reconcile())
-    app.screenAdded.connect(lambda *_: reconcile())
+    app.screenRemoved.connect(screen_removed)
+    app.screenAdded.connect(watch_screen)
+    for screen in app.screens():
+        watch_screen(screen)
     signal.signal(signal.SIGTERM, lambda *_: app.quit())
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     check_topology()
